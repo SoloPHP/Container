@@ -6,6 +6,7 @@ namespace Solo\Container\Internal;
 
 use Psr\Container\ContainerInterface;
 use ReflectionClass;
+use ReflectionParameter;
 use Solo\Container\Exceptions\ContainerException;
 
 /**
@@ -84,27 +85,18 @@ final class Autowirer
         /** @var array<class-string, list<string|Parameter>> $parameters */
         static $parameters = [];
 
-        $name = $class->getName();
-        if (isset($parameters[$name])) {
-            return $parameters[$name];
-        }
-
         $constructor = $class->getConstructor();
         if ($constructor === null) {
-            return $parameters[$name] = [];
+            return [];
         }
 
         // Subclasses inheriting the constructor share its signature, including
         // the declaring scope of self, parent and parameter attributes.
         $declaring = $constructor->getDeclaringClass()->getName();
-        if (!isset($parameters[$declaring])) {
-            $params = [];
-            foreach ($constructor->getParameters() as $param) {
-                $params[] = Parameter::fromReflection($param, $declaring);
-            }
-            $parameters[$declaring] = $params;
-        }
 
-        return $parameters[$name] = $parameters[$declaring];
+        return $parameters[$declaring] ??= array_map(
+            static fn(ReflectionParameter $param) => Parameter::fromReflection($param, $declaring),
+            $constructor->getParameters()
+        );
     }
 }
