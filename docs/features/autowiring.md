@@ -22,8 +22,8 @@ Each constructor parameter is resolved in turn:
 
 1. With `#[Inject('id')]`, from that service id — see [Injection by Id](/features/inject).
 2. A class or interface type is fetched from the container: its factory, its binding, or auto-wiring again. With `#[Lazy]`, a lazy proxy is injected instead — see [Lazy Services](/features/lazy).
-3. Any other parameter takes its default value.
-4. Without one, the class cannot be built: `ContainerException`.
+3. A variadic parameter with no matching dependency takes zero arguments.
+4. Any other parameter takes its default value. Without one, building the class throws `ContainerException`.
 
 A class without a constructor is created with `new`. A parameter typed `self` or `parent` resolves to the declaring class or its parent.
 
@@ -77,9 +77,13 @@ $checkout = $container->get(Checkout::class); // $gateway is null, $clock a new 
 
 Once `PaymentGateway` is bound or registered, it is injected. A dependency the container knows but cannot build — its own dependency is missing, its factory returns the wrong type — still throws: only an unknown dependency falls back.
 
+## Variadic Parameters
+
+For `LoggerInterface ...$loggers`, the container passes the shared logger if the interface is registered. Otherwise `$loggers` is empty. A variadic parameter with `#[Inject]` follows the same rule for its id. A registered dependency that fails to build still raises an error.
+
 ## Other Parameters
 
-Built-in types (`string`, `int`, `array`, …), union and intersection types and untyped parameters are never looked up. They need a default value or `#[Inject]`:
+Built-in types (`string`, `int`, `array`, …), union and intersection types and untyped parameters are never looked up by type. Non-variadic parameters of these types need a default value or `#[Inject]`.
 
 ```php
 use Solo\Container\Attribute\Inject;

@@ -18,7 +18,7 @@ final readonly class Inject
 
 Resolves the parameter from the service id `$id` instead of its type.
 
-- The parameter receives what `get($id)` returns. An id that is not registered leaves the parameter at its default value; without one, building the class throws `ContainerException`.
+- The parameter receives what `get($id)` returns. An unknown id leaves the parameter at its default value or supplies zero arguments to a variadic parameter. A required parameter with an unknown id triggers `ContainerException`.
 - A class or interface type is checked against the value: another type, or `null` for a non-nullable parameter, throws `ContainerException`. Other types take the value as it is.
 - Combined with `#[Lazy]`, the parameter receives a proxy that resolves the id on first use; the id must then yield an instance of exactly the class the type resolves to.
 - Without an id, or repeated, it throws `ContainerException`.

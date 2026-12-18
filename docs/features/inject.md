@@ -35,7 +35,7 @@ final class Reports
 }
 ```
 
-Without a default, building the class throws `ContainerException`:
+An unknown id supplies zero arguments to a variadic parameter. For a required parameter, building the class throws `ContainerException`.
 
 ```text
 Cannot resolve Reports: Service 'reports.title' not found in container.

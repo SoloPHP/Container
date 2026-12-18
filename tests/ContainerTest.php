@@ -42,6 +42,9 @@ use Solo\Tests\Fixtures\NeedsOptionalService;
 use Solo\Tests\Fixtures\NeedsParent;
 use Solo\Tests\Fixtures\ServiceInterface;
 use Solo\Tests\Fixtures\Stateless;
+use Solo\Tests\Fixtures\StatelessWithDestructor;
+use Solo\Tests\Fixtures\WithVariadics;
+use Solo\Tests\Fixtures\WithVariadicServices;
 use ArrayObject;
 use ReflectionClass;
 use stdClass;
@@ -121,6 +124,27 @@ class ContainerTest extends TestCase
         $resolved = $this->container->get(ClassWithDefaultParam::class);
 
         $this->assertEquals('default', $resolved->value);
+    }
+
+    public function testUnresolvedVariadicParametersTakeNoArguments(): void
+    {
+        $resolved = $this->container->get(WithVariadics::class);
+
+        $this->assertSame('default', $resolved->label);
+        $this->assertSame([], $resolved->values);
+        $this->assertSame([], $this->container->get(WithVariadicServices::class)->services);
+    }
+
+    public function testVariadicServiceStillReceivesAKnownDependencyAfterReset(): void
+    {
+        $this->assertSame([], $this->container->get(WithVariadicServices::class)->services);
+        $this->container->reset();
+        $this->container->bind(ServiceInterface::class, DefaultService::class);
+
+        $this->assertSame(
+            [$this->container->get(DefaultService::class)],
+            $this->container->get(WithVariadicServices::class)->services
+        );
     }
 
     public function testThrowsNotFoundForNonExistent(): void
@@ -265,9 +289,8 @@ class ContainerTest extends TestCase
         $this->container->bind(ArrayObject::class, stdClass::class);
         $this->container->lazy(stdClass::class);
 
-        // The $seen guard in concreteClass() must break the binding cycle and
-        // surface a ContainerException rather than looping forever.
         $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage('Cannot create a lazy proxy');
         $this->container->get(stdClass::class);
     }
 
@@ -275,11 +298,24 @@ class ContainerTest extends TestCase
     {
         $this->container->lazy(ArrayObject::class);
 
-        // ArrayObject is instantiable but internal: newLazyProxy() throws a raw
-        // \Error that newProxy() must wrap as a ContainerException.
         $this->expectException(ContainerException::class);
         $this->expectExceptionMessage('Cannot create a lazy proxy');
         $this->container->get(ArrayObject::class);
+    }
+
+    public function testDestructorDoesNotBypassInternalParentRestriction(): void
+    {
+        $service = new class extends ArrayObject {
+            public function __destruct()
+            {
+                $this->exchangeArray([]);
+            }
+        };
+        $this->container->lazy($service::class);
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage('Cannot create a lazy proxy');
+        $this->container->get($service::class);
     }
 
     public function testLazyAfterEagerResolutionInvalidatesCache(): void
@@ -496,6 +532,32 @@ class ContainerTest extends TestCase
         $this->assertSame($this->container->get(ClassWithDependency::class), $resolved->base);
     }
 
+    public function testInheritedConstructorResolvesSelfInItsDeclaringClass(): void
+    {
+        $child = new class (null) extends NeedsInjectedSelf {
+        };
+        $peer = new NeedsInjectedSelf(null);
+        $this->container->set('peer', fn() => $peer);
+
+        $this->assertSame($peer, $this->container->get($child::class)->peer);
+        $this->assertSame($peer, $this->container->get(NeedsInjectedSelf::class)->peer);
+    }
+
+    public function testInheritedConstructorKeepsOnlyItsSignatureAcrossContainers(): void
+    {
+        $child = new class extends NeedsOptionalService {
+        };
+        $first = $this->container->get($child::class);
+        $parent = $this->container->get(NeedsOptionalService::class);
+        $this->assertNotSame($first->withDefault, $parent->withDefault);
+
+        $other = new Container();
+        $other->bind(ServiceInterface::class, DefaultService::class);
+        $service = $other->get(DefaultService::class);
+        $this->assertSame($service, $other->get($child::class)->withDefault);
+        $this->assertSame($service, $other->get($child::class)->nullable);
+    }
+
     public function testInjectWithoutIdThrowsContainerException(): void
     {
         $this->expectException(ContainerException::class);
@@ -706,6 +768,66 @@ class ContainerTest extends TestCase
         $this->assertNotLazy($service);
     }
 
+    public function testStatelessLazyServiceHasOnlyOneDestructorCall(): void
+    {
+        $this->container->lazy(StatelessWithDestructor::class);
+        $this->container->get(StatelessWithDestructor::class);
+        $this->assertSame(1, StatelessWithDestructor::$instances);
+
+        $this->container->reset();
+        $this->assertSame(0, StatelessWithDestructor::$instances);
+    }
+
+    public function testLazyServiceWithDestructorAndPrivateStateIsStillDeferred(): void
+    {
+        $service = new class {
+            private string $value = 'ready';
+
+            public function value(): string
+            {
+                return $this->value;
+            }
+
+            public function __destruct()
+            {
+                unset($this->value);
+            }
+        };
+        $this->container->set($service::class, fn() => $service);
+        $this->container->lazy($service::class);
+
+        $proxy = $this->container->get($service::class);
+        $this->assertLazyUninitialized($proxy);
+        $this->assertSame('ready', $proxy->value());
+    }
+
+    public function testDeferredResolutionKeepsItsChainAndCanBeRetried(): void
+    {
+        $this->container->lazy(NeedsInterface::class);
+        $proxy = $this->container->get(NeedsInterface::class);
+        try {
+            $this->fail('Unexpectedly resolved ' . $proxy->service::class);
+        } catch (ContainerException $e) {
+            $this->assertStringContainsString('Cannot resolve ' . NeedsInterface::class, $e->getMessage());
+            $this->assertInstanceOf(NotFoundException::class, $e->getPrevious());
+        }
+
+        $this->container->bind(ServiceInterface::class, DefaultService::class);
+        $this->assertSame($this->container->get(DefaultService::class), $proxy->service);
+        $this->assertSame($proxy, $this->container->get(NeedsInterface::class));
+    }
+
+    public function testLazyFactoryCannotReturnItsOwnProxy(): void
+    {
+        $this->container->set(DefaultService::class, fn(Container $c) => $c->get(DefaultService::class));
+        $this->container->lazy(DefaultService::class);
+        $proxy = $this->container->get(DefaultService::class);
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage('Circular dependency detected');
+        $this->assertSame('default', $proxy->name);
+    }
+
     public function testLazyFactoryReturningASubclassFailsOnFirstUse(): void
     {
         $this->container->set(ClassWithDependency::class, fn() => new ClassWithDependencySubclass(new stdClass()));
@@ -767,6 +889,19 @@ class ContainerTest extends TestCase
 
         $this->assertSame($this->container, $resolved->nullable);
         $this->assertSame($this->container, $resolved->withDefault);
+    }
+
+    public function testConstructorMetadataRetainsNeitherContainerNorLazyDependency(): void
+    {
+        $container = new Container();
+        $reference = WeakReference::create($container);
+        $dependency = WeakReference::create($container->get(NeedsLazyDependency::class)->dependency);
+
+        $container->reset();
+        unset($container);
+
+        $this->assertNull($dependency->get());
+        $this->assertNull($reference->get());
     }
 
     public function testResolvingItselfLeavesNoReferenceToItself(): void

@@ -62,11 +62,11 @@ $container->set(Connection::class, fn() => new Connection('db2'));
 $conn2 = $container->get(Connection::class); // Connection to db2
 ```
 
-Services built earlier keep the instance they received.
+Ids linked to the changed id by [bindings](/features/binding#replacing-a-registration) follow the new registration. Services built earlier keep the instance they received.
 
 ## Resetting All Instances
 
-`reset()` drops every cached instance, so the whole graph is built again on demand. Factories, bindings and lazy marks stay:
+`reset()` drops every cached instance, so the whole graph is built again on demand. Factories, bindings and lazy marks stay. The container reuses constructor metadata and evaluates arguments and default values again on each build.
 
 ```php
 $container->reset();

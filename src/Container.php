@@ -4,14 +4,15 @@ declare(strict_types=1);
 
 namespace Solo\Container;
 
+use Closure;
 use Psr\Container\ContainerInterface;
 use Psr\Container\NotFoundExceptionInterface;
-use ReflectionClass;
 use Solo\Contracts\Container\WritableContainerInterface;
 use Solo\Container\Exceptions\ContainerException;
 use Solo\Container\Exceptions\NotFoundException;
+use Solo\Container\Internal\Autowirer;
+use Solo\Container\Internal\Bindings;
 use Solo\Container\Internal\LazyProxy;
-use Solo\Container\Internal\Parameter;
 
 /** @no-named-arguments */
 final class Container implements WritableContainerInterface
@@ -35,7 +36,7 @@ final class Container implements WritableContainerInterface
     /** @var array<string, true> */
     private array $lazy = [];
 
-    /** @var array<string, true> */
+    /** @var array<string, bool> Active resolutions and whether their result can still be cached. */
     private array $resolving = [];
 
     /** @param array<string, callable(self): mixed> $services */
@@ -55,12 +56,16 @@ final class Container implements WritableContainerInterface
     public function set(string $id, callable $factory): void
     {
         $this->services[$id] = $factory;
-        unset($this->bindings[$id], $this->instances[$id]);
+        unset($this->bindings[$id]);
+        $this->invalidate($id);
     }
 
     public function reset(): void
     {
         $this->instances = [];
+        foreach ($this->resolving as $id => $_) {
+            $this->resolving[$id] = false;
+        }
     }
 
     /**
@@ -72,7 +77,8 @@ final class Container implements WritableContainerInterface
     public function bind(string $abstract, string $concrete): void
     {
         $this->bindings[$abstract] = $concrete;
-        unset($this->services[$abstract], $this->instances[$abstract]);
+        unset($this->services[$abstract]);
+        $this->invalidate($abstract);
     }
 
     /**
@@ -91,7 +97,7 @@ final class Container implements WritableContainerInterface
     public function lazy(string $id): void
     {
         $this->lazy[$id] = true;
-        unset($this->instances[$id]);
+        $this->invalidate($id);
     }
 
     public function has(string $id): bool
@@ -129,25 +135,65 @@ final class Container implements WritableContainerInterface
             return $this;
         }
 
-        // An id marked lazy() is cached as its proxy, so the proxy builds the entry
-        // with build(), which bypasses the cache.
-        return $this->instances[$id] = $this->checked($id, isset($this->lazy[$id])
-            ? $this->lazyProxy($id, $id, "'$id'", fn(): mixed => $this->build($id))
-            : $this->build($id));
+        return $this->resolve($id);
     }
 
-    /**
-     * @throws NotFoundException
-     * @throws ContainerException
-     */
-    private function build(string $id): mixed
+    private function invalidate(string $id): void
+    {
+        if (!$this->instances && !$this->resolving) {
+            return;
+        }
+
+        foreach (Bindings::affected($this->bindings, $id) as $key) {
+            unset($this->instances[$key]);
+            if (isset($this->resolving[$key])) {
+                $this->resolving[$key] = false;
+            }
+        }
+    }
+
+    /** A proxy initializer bypasses the cache, which already holds the proxy. */
+    private function resolve(string $id, bool $deferred = false): mixed
     {
         if (isset($this->resolving[$id])) {
             throw new ContainerException("Circular dependency detected: {$this->chain($id)}");
         }
 
-        $this->resolving[$id] = true;
+        $this->resolving[$id] = !$deferred;
 
+        try {
+            if ($deferred) {
+                return $this->build($id);
+            }
+
+            $value = isset($this->lazy[$id]) ? $this->lazyService($id) : $this->build($id);
+            $value = $this->checked($id, $value);
+
+            // A factory may have replaced this registration or reset the container.
+            if ($this->resolving[$id]) {
+                $this->instances[$id] = $value;
+            }
+
+            return $value;
+        } finally {
+            unset($this->resolving[$id]);
+        }
+    }
+
+    private function lazyService(string $id): object
+    {
+        // A stateless service is built within the current resolution. A deferred
+        // initializer starts a new resolution when the proxy is first used.
+        return $this->lazyProxy(
+            $id,
+            $id,
+            "'$id'",
+            fn(string $key, bool $deferred) => $deferred ? $this->resolve($key, true) : $this->build($key)
+        );
+    }
+
+    private function build(string $id): mixed
+    {
         try {
             if (isset($this->services[$id])) {
                 return $this->services[$id]($this);
@@ -158,13 +204,11 @@ final class Container implements WritableContainerInterface
             }
 
             if (class_exists($id)) {
-                return $this->resolve($id);
+                return Autowirer::build($id, $this, $this->lazyProxy(...));
             }
         } catch (NotFoundExceptionInterface $e) {
             // A missing dependency is an error resolving this id, not a missing entry (PSR-11).
             throw new ContainerException("Cannot resolve {$this->chain()}: {$e->getMessage()}", 0, $e);
-        } finally {
-            unset($this->resolving[$id]);
         }
 
         throw $this->notFound($id);
@@ -203,144 +247,32 @@ final class Container implements WritableContainerInterface
     }
 
     /**
-     * A lazy proxy of the class $type resolves to, directly or through a binding,
-     * standing in for the entry $id. It runs $initializer on first use; $at names
-     * it in errors.
+     * A lazy injection reaches its shared entry through get(). An id marked
+     * lazy() supplies its own initializer to bypass the cached proxy.
      *
-     * @param callable(): mixed $initializer
-     * @throws NotFoundException
-     * @throws ContainerException
+     * @param (Closure(string, bool): mixed)|null $initializer
      */
-    private function lazyProxy(string $id, string $type, string $at, callable $initializer): object
+    private function lazyProxy(string $id, string $type, string $at, ?Closure $initializer = null): object
     {
+        if ($this->isSelf($id)) {
+            return $this;
+        }
+
         if (!$this->has($id)) {
             throw $this->notFound($id);
         }
 
-        $class = $this->concreteClass($type) ?? throw new ContainerException(
-            "Cannot create a lazy proxy for $at: '$type' does not resolve to an instantiable class."
-        );
-
-        return LazyProxy::create($this->reflect($class), $at, $initializer);
-    }
-
-    /**
-     * Follow the binding chain to the concrete class an id resolves to, or null
-     * if it is not (and is not bound to) an existing class. An id that resolves
-     * to the container itself resolves to its class.
-     *
-     * @return class-string|null
-     */
-    private function concreteClass(string $id): ?string
-    {
-        $seen = [];
-
-        while (isset($this->bindings[$id])) {
-            if (isset($seen[$id])) {
-                return null;
-            }
-            $seen[$id] = true;
-            $id = $this->bindings[$id];
+        $target = Bindings::target($this->bindings, $type);
+        if ($target !== null && $this->isSelf($target)) {
+            $target = self::class;
         }
 
-        return match (true) {
-            class_exists($id) => $id,
-            $this->isSelf($id) => self::class,
-            default => null,
-        };
-    }
-
-    /**
-     * @param class-string $id
-     * @throws NotFoundException
-     * @throws ContainerException
-     */
-    private function resolve(string $id): object
-    {
-        $reflector = $this->reflect($id);
-
-        return $reflector->newInstanceArgs(
-            array_map($this->resolveParameter(...), Parameter::ofConstructor($reflector))
-        );
-    }
-
-    /**
-     * @param class-string $class
-     * @return ReflectionClass<object>
-     * @throws ContainerException
-     */
-    private function reflect(string $class): ReflectionClass
-    {
-        $reflection = new ReflectionClass($class);
-
-        if (!$reflection->isInstantiable()) {
-            throw new ContainerException("Class '$class' is not instantiable.");
+        if ($target === null || !class_exists($target)) {
+            throw new ContainerException(
+                "Cannot create a lazy proxy for $at: '$type' does not resolve to an instantiable class."
+            );
         }
 
-        return $reflection;
-    }
-
-    /**
-     * @throws NotFoundException
-     * @throws ContainerException
-     */
-    private function resolveParameter(Parameter $param): mixed
-    {
-        try {
-            return $this->resolveDependency($param);
-        } catch (NotFoundException $e) {
-            // An unknown dependency leaves an optional parameter at its default value.
-            return $param->hasDefaultValue() ? $param->defaultValue() : throw $e;
-        }
-    }
-
-    /**
-     * @throws NotFoundException
-     * @throws ContainerException
-     */
-    private function resolveDependency(Parameter $param): mixed
-    {
-        $type = $param->type;
-
-        // #[Lazy] applies only to a class or interface type; on any other parameter it is
-        // ignored, as it is on a dependency that is the container itself, already built.
-        if ($type !== null && $param->lazy && !$this->isSelf($param->id ?? $type)) {
-            // A transient reference: on first use it reaches the shared entry of the
-            // #[Inject] id, or of the type, through get().
-            $target = $param->id ?? $type;
-            $proxy = $this->lazyProxy($target, $type, $param->description(), fn(): mixed => $this->get($target));
-
-            return $this->injected($param, $target, $proxy);
-        }
-
-        if ($param->id !== null) {
-            return $this->injected($param, $param->id, $this->get($param->id));
-        }
-
-        if ($type !== null) {
-            return $this->get($type);
-        }
-
-        if ($param->hasDefaultValue()) {
-            return $param->defaultValue();
-        }
-
-        throw new ContainerException("Cannot resolve parameter {$param->description()}.");
-    }
-
-    /**
-     * $value, resolved from the id $id, if the parameter takes it.
-     *
-     * @throws ContainerException
-     */
-    private function injected(Parameter $param, string $id, mixed $value): mixed
-    {
-        if ($param->accepts($value)) {
-            return $value;
-        }
-
-        throw new ContainerException(
-            "Service '$id' injected into {$param->description()} is " . get_debug_type($value) . ", not {$param->type}."
-        );
+        return LazyProxy::create(Autowirer::reflect($target), $id, $at, $initializer ?? $this);
     }
 }

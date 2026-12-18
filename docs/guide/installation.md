@@ -3,7 +3,7 @@
 ## Requirements
 
 - PHP 8.4 or higher — `lazy()` and `#[Lazy]` build native lazy objects, new in PHP 8.4
-- `solophp/contracts` 1.7 or higher, which brings `psr/container`; Composer installs both
+- `solophp/contracts` 1.7 or later in the 1.x series and `psr/container` 2.x, installed by Composer
 
 ## Composer
 
@@ -19,6 +19,7 @@ composer require solophp/container
 {
     "require": {
         "php": ">=8.4",
+        "psr/container": "^2.0",
         "solophp/contracts": "^1.7"
     }
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Replacing a registration or marking it lazy now clears cached aliases along the entire binding chain. Existing consumers keep the dependencies they received.
+- A factory that changes its own registration or calls `reset()` can no longer put an obsolete value back in the cache.
+- A lazy factory returning its own proxy now raises `ContainerException` for the cycle.
+- A lazy service without instance properties runs its destructor only for the real instance.
+- An unresolved variadic constructor parameter receives zero arguments. A known dependency still supplies one argument.
+
+### Changed
+
+- Auto-wiring shares metadata for inherited constructors and retains parameter reflection only for default values. Each container resolves its own arguments, including fresh default objects.
+- Lazy constructor arguments use a single initializer object that looks up the shared service on first use.
+- Declared the existing `psr/container` 2.x dependency directly. The test suite supports PHPUnit 12.5 and 13.
+
 ## 4.1.0 — 2026-11-11
 
 ### Added

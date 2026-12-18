@@ -48,6 +48,8 @@ $container->bind('logger', FileLogger::class);
 $container->get('logger'); // FileLogger
 ```
 
+Changing a target with `set()`, `bind()` or `lazy()` also clears cached entries that point to it through one or more bindings. For example, after replacing `FileLogger::class`, the next `get('logger')` uses the new registration. Objects already built keep their dependencies. Call `reset()` to rebuild those objects on the next lookup.
+
 ## Cycles
 
 A class bound to itself, or two bindings pointing at each other, fail on `get()` with `ContainerException`:
