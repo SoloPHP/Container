@@ -1,6 +1,7 @@
 # Solo Container
 
 [![Latest Version on Packagist](https://img.shields.io/packagist/v/solophp/container.svg)](https://packagist.org/packages/solophp/container)
+[![CI](https://github.com/SoloPHP/Container/actions/workflows/ci.yml/badge.svg)](https://github.com/SoloPHP/Container/actions/workflows/ci.yml)
 [![PHP Version](https://img.shields.io/badge/PHP-8.4%2B-8892BF.svg)](https://php.net/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen.svg)](https://github.com/solophp/container)
