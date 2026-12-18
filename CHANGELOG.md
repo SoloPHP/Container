@@ -1,12 +1,12 @@
 # Changelog
 
-## Unreleased
+## 4.1.1 — 2026-12-18
 
 ### Fixed
 
 - Replacing a registration or marking it lazy now clears cached aliases along the entire binding chain. Existing consumers keep the dependencies they received.
 - A factory that changes its own registration or calls `reset()` can no longer put an obsolete value back in the cache.
-- A lazy factory returning its own proxy now raises `ContainerException` for the cycle.
+- A lazy factory returning its own proxy, directly or through lazy aliases, now raises `ContainerException` for the cycle.
 - A lazy service without instance properties runs its destructor only for the real instance.
 - An unresolved variadic constructor parameter receives zero arguments. A known dependency still supplies one argument.
 

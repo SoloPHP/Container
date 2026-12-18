@@ -20,9 +20,9 @@ final readonly class LazyProxy
 {
     /**
      * @param ReflectionClass<object> $class
-     * @param ContainerInterface|(Closure(string, bool): mixed) $initializer
+     * @param ContainerInterface|(Closure(string, self, ?object): object) $initializer
      */
-    private function __construct(
+    public function __construct(
         private ReflectionClass $class,
         private string $id,
         private string $at,
@@ -31,46 +31,41 @@ final readonly class LazyProxy
     }
 
     /**
-     * A lazy parameter looks up its id in the container on first use.
-     * A service marked lazy() uses a closure to build its own entry.
-     * The closure receives the id and whether PHP deferred initialization.
+     * Returns null for classes without state. The caller then initializes eagerly.
      *
-     * @param ReflectionClass<object> $class an instantiable class
-     * @param ContainerInterface|(Closure(string, bool): mixed) $initializer
      * @throws ContainerException
      */
-    public static function create(
-        ReflectionClass $class,
-        string $id,
-        string $at,
-        ContainerInterface|Closure $initializer,
-    ): object {
-        $forward = new self($class, $id, $at, $initializer);
+    public function create(): ?object
+    {
+        $class = $this->class;
 
         // PHP would create an ordinary object without calling its constructor.
         // Discarding it would run a destructor on a service we never built.
         if ($class->hasMethod('__destruct') && !self::hasState($class)) {
-            return $forward();
+            return null;
         }
 
         try {
-            $proxy = $class->newLazyProxy($forward);
+            $proxy = $class->newLazyProxy($this);
         } catch (\Error $e) {
-            throw new ContainerException("Cannot create a lazy proxy for $at: {$e->getMessage()}.", 0, $e);
+            throw new ContainerException("Cannot create a lazy proxy for {$this->at}: {$e->getMessage()}.", 0, $e);
         }
 
         // PHP marks the proxy of a class without instance properties as initialized
         // at once, without ever running the initializer: build the instance now.
-        return $class->isUninitializedLazyObject($proxy) ? $proxy : $forward();
+        return $class->isUninitializedLazyObject($proxy) ? $proxy : null;
     }
 
     public function __invoke(?object $proxy = null): object
     {
-        $name = $this->class->getName();
-        $value = $this->initializer instanceof Closure
-            ? ($this->initializer)($this->id, $proxy !== null)
-            : $this->initializer->get($this->id);
+        return $this->initializer instanceof Closure
+            ? ($this->initializer)($this->id, $this, $proxy)
+            : $this->forward($this->initializer->get($this->id), $proxy);
+    }
 
+    public function forward(mixed $value, ?object $proxy): object
+    {
+        $name = $proxy !== null ? $proxy::class : $this->class->getName();
         if (!is_object($value) || $value::class !== $name) {
             throw new ContainerException(
                 "Cannot initialize the lazy proxy for {$this->at}: it resolved to " . get_debug_type($value)

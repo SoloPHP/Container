@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Solo\Container;
 
-use Closure;
 use Psr\Container\ContainerInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use Solo\Contracts\Container\WritableContainerInterface;
@@ -36,7 +35,7 @@ final class Container implements WritableContainerInterface
     /** @var array<string, true> */
     private array $lazy = [];
 
-    /** @var array<string, bool> Active resolutions and whether their result can still be cached. */
+    /** @var array<string, bool|object> Active proxy, or whether an eager result may still be cached. */
     private array $resolving = [];
 
     /** @param array<string, callable(self): mixed> $services */
@@ -63,8 +62,10 @@ final class Container implements WritableContainerInterface
     public function reset(): void
     {
         $this->instances = [];
-        foreach ($this->resolving as $id => $_) {
-            $this->resolving[$id] = false;
+        foreach ($this->resolving as $id => $active) {
+            if ($active === true) {
+                $this->resolving[$id] = false;
+            }
         }
     }
 
@@ -128,11 +129,13 @@ final class Container implements WritableContainerInterface
             return $this->instances[$id];
         }
 
-        // The container is not cached under its ids: reset() has nothing to drop and
-        // the container holds no reference to itself. Nor is it proxied when the id is
-        // marked lazy(): there is nothing to defer.
-        if ($this->isSelf($id)) {
+        // The container needs neither a proxy nor a cached reference to itself.
+        if (isset(self::SELF_IDS[$id]) && !$this->registered($id)) {
             return $this;
+        }
+
+        if (isset($this->lazy[$id])) {
+            return $this->lazyProxy($id, $id, "'$id'", true);
         }
 
         return $this->resolve($id);
@@ -146,31 +149,49 @@ final class Container implements WritableContainerInterface
 
         foreach (Bindings::affected($this->bindings, $id) as $key) {
             unset($this->instances[$key]);
-            if (isset($this->resolving[$key])) {
+            if (($this->resolving[$key] ?? false) === true) {
                 $this->resolving[$key] = false;
             }
         }
     }
 
-    /** A proxy initializer bypasses the cache, which already holds the proxy. */
-    private function resolve(string $id, bool $deferred = false): mixed
+    /**
+     * Track the build through proxy initialization. Only eager results go
+     * in the cache, since a deferred service already has a shared proxy.
+     *
+     * @return ($lazy is null ? mixed : object)
+     */
+    private function resolve(string $id, ?LazyProxy $lazy = null, ?object $proxy = null): mixed
     {
         if (isset($this->resolving[$id])) {
             throw new ContainerException("Circular dependency detected: {$this->chain($id)}");
         }
 
-        $this->resolving[$id] = !$deferred;
+        $this->resolving[$id] = $proxy ?? true;
 
         try {
-            if ($deferred) {
-                return $this->build($id);
+            $value = $this->build($id);
+            if ($lazy !== null) {
+                // PHP cannot unwrap a proxy whose initializer is already running.
+                if (count($this->resolving) > 1 && is_object($value)) {
+                    $active = array_search($value, $this->resolving, true);
+                    if ($active !== false) {
+                        throw new ContainerException("Circular dependency detected: {$this->chain((string) $active)}");
+                    }
+                }
+
+                $value = $lazy->forward($value, $proxy);
+                if ($proxy !== null) {
+                    return $value;
+                }
             }
 
-            $value = isset($this->lazy[$id]) ? $this->lazyService($id) : $this->build($id);
-            $value = $this->checked($id, $value);
+            if (!$value instanceof $id) {
+                $this->assertUntypedId($id, $value);
+            }
 
             // A factory may have replaced this registration or reset the container.
-            if ($this->resolving[$id]) {
+            if ($this->resolving[$id] === true) {
                 $this->instances[$id] = $value;
             }
 
@@ -178,18 +199,6 @@ final class Container implements WritableContainerInterface
         } finally {
             unset($this->resolving[$id]);
         }
-    }
-
-    private function lazyService(string $id): object
-    {
-        // A stateless service is built within the current resolution. A deferred
-        // initializer starts a new resolution when the proxy is first used.
-        return $this->lazyProxy(
-            $id,
-            $id,
-            "'$id'",
-            fn(string $key, bool $deferred) => $deferred ? $this->resolve($key, true) : $this->build($key)
-        );
     }
 
     private function build(string $id): mixed
@@ -220,10 +229,9 @@ final class Container implements WritableContainerInterface
         return implode(' -> ', [...array_keys($this->resolving), ...$tail]);
     }
 
-    /** Whether $id resolves to the container itself: one of its ids with no registration. */
-    private function isSelf(string $id): bool
+    private function registered(string $id): bool
     {
-        return isset(self::SELF_IDS[$id]) && !isset($this->services[$id]) && !isset($this->bindings[$id]);
+        return isset($this->services[$id]) || isset($this->bindings[$id]);
     }
 
     private function notFound(string $id): NotFoundException
@@ -232,29 +240,25 @@ final class Container implements WritableContainerInterface
     }
 
     /**
-     * An id that names a class or interface must resolve to an instance of it.
+     * A value that failed instanceof is valid only under a free-form id.
      *
      * @throws ContainerException
      */
-    private function checked(string $id, mixed $value): mixed
+    private function assertUntypedId(string $id, mixed $value): void
     {
         // class_exists() has run the autoloader for $id, so interface_exists() need not.
-        if ($value instanceof $id || !(class_exists($id) || interface_exists($id, false))) {
-            return $value;
+        if (class_exists($id) || interface_exists($id, false)) {
+            throw new ContainerException("Service '$id' is " . get_debug_type($value) . ", not an instance of $id.");
         }
-
-        throw new ContainerException("Service '$id' is " . get_debug_type($value) . ", not an instance of $id.");
     }
 
     /**
-     * A lazy injection reaches its shared entry through get(). An id marked
-     * lazy() supplies its own initializer to bypass the cached proxy.
-     *
-     * @param (Closure(string, bool): mixed)|null $initializer
+     * A lazy service caches its proxy and builds through resolve(). A lazy
+     * parameter gets a private proxy that looks up the shared entry via get().
      */
-    private function lazyProxy(string $id, string $type, string $at, ?Closure $initializer = null): object
+    private function lazyProxy(string $id, string $type, string $at, bool $service = false): object
     {
-        if ($this->isSelf($id)) {
+        if (!$service && isset(self::SELF_IDS[$id]) && !$this->registered($id)) {
             return $this;
         }
 
@@ -262,8 +266,8 @@ final class Container implements WritableContainerInterface
             throw $this->notFound($id);
         }
 
-        $target = Bindings::target($this->bindings, $type);
-        if ($target !== null && $this->isSelf($target)) {
+        $target = isset($this->bindings[$type]) ? Bindings::target($this->bindings, $type) : $type;
+        if ($target !== null && isset(self::SELF_IDS[$target]) && !$this->registered($target)) {
             $target = self::class;
         }
 
@@ -273,6 +277,16 @@ final class Container implements WritableContainerInterface
             );
         }
 
-        return LazyProxy::create(Autowirer::reflect($target), $id, $at, $initializer ?? $this);
+        $lazy = new LazyProxy(Autowirer::reflect($target), $id, $at, $service ? $this->resolve(...) : $this);
+        $proxy = $lazy->create();
+        if (!$service || $proxy === null) {
+            return $proxy ?? $lazy();
+        }
+
+        if (!$proxy instanceof $id) {
+            $this->assertUntypedId($id, $proxy);
+        }
+
+        return $this->instances[$id] = $proxy;
     }
 }

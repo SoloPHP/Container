@@ -266,6 +266,73 @@ class ContainerTest extends TestCase
         $this->assertSame($a->b, $this->container->get(CircularB::class));
     }
 
+    public function testLazyProxyStillBreaksTheCycleAfterReset(): void
+    {
+        $this->container->lazy(CircularA::class);
+        $old = $this->container->get(CircularA::class);
+        $this->container->reset();
+
+        $b = $old->b;
+        $this->assertNotSame($old, $b->a);
+        $this->assertLazyUninitialized($b->a);
+        $this->assertSame($b->a, $this->container->get(CircularA::class));
+        $this->assertSame($b, $b->a->b);
+    }
+
+    public function testLazyProxyStillBreaksTheCycleAfterSet(): void
+    {
+        $this->container->lazy(CircularA::class);
+        $old = $this->container->get(CircularA::class);
+        $this->container->set(CircularA::class, static function (Container $c): CircularA {
+            return new CircularA(new CircularB($c->get(CircularA::class)));
+        });
+
+        $current = $old->b->a;
+        $this->assertNotSame($old, $current);
+        $this->assertLazyUninitialized($current);
+        $this->assertSame($current, $this->container->get(CircularA::class));
+        $this->assertNotSame($old->b, $current->b);
+    }
+
+    public function testOldProxyReportsTheNewStatelessClassAfterRebinding(): void
+    {
+        $this->container->bind(ServiceInterface::class, DefaultService::class);
+        $this->container->lazy(ServiceInterface::class);
+        $old = $this->container->get(ServiceInterface::class);
+        $this->assertInstanceOf(DefaultService::class, $old);
+
+        $this->container->bind(ServiceInterface::class, Stateless::class);
+        $this->assertInstanceOf(Stateless::class, $this->container->get(ServiceInterface::class));
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage(
+            'it resolved to ' . Stateless::class . ', not an instance of exactly ' . DefaultService::class
+        );
+        $this->assertSame('default', $old->name);
+    }
+
+    public function testInitializingTheNewProxyDuringTheOriginalBuildIsACycle(): void
+    {
+        $id = DefaultService::class;
+        $this->container->lazy($id);
+        $old = $this->container->get($id);
+        $this->container->set($id, static fn(Container $c) => new DefaultService($c->get($id)->name));
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage("Circular dependency detected: $id -> $id");
+        $this->assertSame('default', $old->name);
+    }
+
+    public function testStatelessLazyFactoryCannotResolveItself(): void
+    {
+        $this->container->set(Stateless::class, static fn(Container $c) => $c->get(Stateless::class));
+        $this->container->lazy(Stateless::class);
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage('Circular dependency detected');
+        $this->container->get(Stateless::class);
+    }
+
     public function testLazyOnNonInstantiableClassThrows(): void
     {
         $this->container->lazy(AbstractService::class);
@@ -766,6 +833,20 @@ class ContainerTest extends TestCase
         $this->assertSame(1, $calls);
         $this->assertInstanceOf(Stateless::class, $service);
         $this->assertNotLazy($service);
+        $this->assertSame($service, $this->container->get(Stateless::class));
+    }
+
+    public function testResetDuringStatelessLazyBuildPreventsCaching(): void
+    {
+        $this->container->lazy(Stateless::class);
+        $this->container->set(Stateless::class, static function (Container $c): Stateless {
+            $c->reset();
+
+            return new Stateless();
+        });
+
+        $first = $this->container->get(Stateless::class);
+        $this->assertNotSame($first, $this->container->get(Stateless::class));
     }
 
     public function testStatelessLazyServiceHasOnlyOneDestructorCall(): void
@@ -820,6 +901,61 @@ class ContainerTest extends TestCase
     public function testLazyFactoryCannotReturnItsOwnProxy(): void
     {
         $this->container->set(DefaultService::class, fn(Container $c) => $c->get(DefaultService::class));
+        $this->container->lazy(DefaultService::class);
+        $proxy = $this->container->get(DefaultService::class);
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage('Circular dependency detected');
+        $this->assertSame('default', $proxy->name);
+    }
+
+    public function testLazyFactoryReturningItsLazyAliasReportsTheCycle(): void
+    {
+        $id = DefaultService::class;
+        $this->container->bind('alias', $id);
+        $this->container->set($id, static fn(Container $c) => $c->get('alias'));
+        $this->container->lazy('alias');
+        $this->container->lazy($id);
+        $alias = $this->container->get('alias');
+        $this->assertInstanceOf(DefaultService::class, $alias);
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage("Circular dependency detected: alias -> $id -> alias");
+        $this->assertSame('default', $alias->name);
+    }
+
+    public function testLazyAliasForwardsToTheSharedLazyService(): void
+    {
+        $this->container->bind('alias', DefaultService::class);
+        $this->container->lazy('alias');
+        $this->container->lazy(DefaultService::class);
+
+        $alias = $this->container->get('alias');
+        $this->assertInstanceOf(DefaultService::class, $alias);
+        $alias->name = 'changed';
+        $this->assertSame('changed', $this->container->get(DefaultService::class)->name);
+    }
+
+    public function testReplacementFactoryCannotReturnTheEvictedProxy(): void
+    {
+        $this->container->lazy(DefaultService::class);
+        $old = $this->container->get(DefaultService::class);
+        $this->container->set(DefaultService::class, static fn() => $old);
+
+        $this->expectException(ContainerException::class);
+        $this->expectExceptionMessage('Circular dependency detected');
+        $this->assertSame('default', $old->name);
+    }
+
+    public function testLazyFactoryCannotReturnItsOwnReplacementProxyAfterReset(): void
+    {
+        $calls = 0;
+        $this->container->set(DefaultService::class, static function (Container $c) use (&$calls): DefaultService {
+            self::assertSame(1, ++$calls, 'The replacement proxy must not restart the factory.');
+            $c->reset();
+
+            return $c->get(DefaultService::class);
+        });
         $this->container->lazy(DefaultService::class);
         $proxy = $this->container->get(DefaultService::class);
 

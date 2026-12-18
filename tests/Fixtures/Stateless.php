@@ -4,6 +4,6 @@ declare(strict_types=1);
 
 namespace Solo\Tests\Fixtures;
 
-class Stateless
+class Stateless implements ServiceInterface
 {
 }
